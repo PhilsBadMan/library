@@ -160,6 +160,9 @@ def parse_entry(page, url):
 
 
 class MommaClient(Client):
+    # This client retries checkpoints and reports its own final failures.
+    archive_diagnostics = False
+
     def __init__(self):
         super().__init__()
         self.base = self.base.replace('/archive/jobs/', '/momma/jobs/')

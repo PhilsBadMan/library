@@ -53,6 +53,8 @@ def page_url(value, base='https://yoto.space/'):
 
 
 class DiscoveryClient(Client):
+    archive_diagnostics = False
+
     def __init__(self):
         super().__init__()
         self.base = self.base.replace('/archive/jobs/', '/space/jobs/')

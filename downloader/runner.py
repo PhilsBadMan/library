@@ -49,6 +49,24 @@ TERMINAL_MEDIA_ERRORS = {'media_access_denied', 'media_unavailable',
                          'media_format_unsupported', 'media_live_unsupported'}
 ARCHIVE_USER_AGENT = 'ToyoArchive/1.0 (+https://ui.yackorder.org)'
 MAX_MEDIA_REDIRECTS = 10
+TRUSTED_API_CODES = ('archive_withdrawn', 'reconnect_required')
+RESPONSE_ERRORS = (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
+LOG_STAGES = {
+    'fetching', 'packaging', 'uploading', 'verifying', 'inspecting',
+    'inventory', 'checking', 'restoring', 'handover',
+}
+LOG_OPERATIONS = {
+    'claim', 'source', 'heartbeat', 'fail', 'complete', 'checkpoint', 'receipt',
+    'cold-progress', 'cold-checkpoint', 'cold-complete', 'drive-token', 'gofile-intent',
+    'myo-presence', 'podcast-inventory', 'podcast-legacy', 'space-observe', 'space-unchanged',
+    'inventory-page', 'inspection', 'storage-folder', 'page-result', 'upload-intent',
+    'hot-receipt', 'cold-receipt', 'write-probe', 'handover-page',
+    'interactive-snapshot', 'interactive-result',
+}
+
+
+def log_stage(stage):
+    return stage if isinstance(stage, str) and stage in LOG_STAGES else 'other'
 
 
 def report_unexpected_failure(error,stage):
@@ -56,15 +74,14 @@ def report_unexpected_failure(error,stage):
     if isinstance(error,requests.exceptions.SSLError):kind='tls'
     elif isinstance(error,(requests.exceptions.Timeout,subprocess.TimeoutExpired)):kind='timeout'
     elif isinstance(error,requests.exceptions.ConnectionError):kind='connection'
-    elif isinstance(error,OSError):kind='filesystem'
+    elif isinstance(error,RESPONSE_ERRORS):kind='response'
     elif isinstance(error,(ValueError,KeyError,TypeError)):kind='metadata'
+    elif isinstance(error,OSError):kind='filesystem'
     elif isinstance(error,MemoryError):kind='resource'
     else:kind='other'
-    allowed={'fetching','packaging','uploading','verifying','inspecting','inventory','checking','restoring'}
-    safe_stage=stage if isinstance(stage,str) and stage in allowed else 'other'
-    result={'event':'archive.unexpected_failure','stage':safe_stage,'kind':kind}
+    result={'event':'archive.unexpected_failure','stage':log_stage(stage),'kind':kind}
     if kind=='filesystem':result['reason']={2:'missing',13:'permission',28:'no_space',30:'read_only'}.get(error.errno,'other')
-    print(json.dumps(result))
+    print(json.dumps(result), flush=True)
 
 
 def digest(path):
@@ -236,10 +253,18 @@ def normalized_image(url, path, prefetched=None):
         temp.unlink(missing_ok=True)
 
 
+def reject_source(reason):
+    # Local validation failures have no HTTP status. Never log the rejected value.
+    allowed = {'withdrawal_notice', 'card_id', 'snapshot_identity', 'snapshot_count', 'snapshot_duration'}
+    print(json.dumps({'event': 'archive.source_rejected', 'reason': reason if reason in allowed else 'other'}), flush=True)
+    raise ArchiveError('source_unavailable')
+
+
 def capture_space_media(source, work):
     raw = source['card']
     from archive_labels import is_withdrawal_notice
-    if is_withdrawal_notice(raw):raise ArchiveError('source_unavailable')
+    if is_withdrawal_notice(raw):
+        reject_source('withdrawal_notice')
     if str((raw.get('content') or {}).get('playbackType', '')).lower() in {'radio', 'live', 'stream'}:
         raise ArchiveError('media_live_unsupported')
     captures = {}
@@ -304,12 +329,12 @@ def build_archive(source, work, captures=None):
     card = scrub_json(source['publicCard'])
     card_id = card['cardId']
     if not re.fullmatch(r'[A-Za-z0-9]{5}', card_id):
-        raise ArchiveError('source_unavailable')
+        reject_source('card_id')
     snapshot = source.get('sourceSnapshot')
     if snapshot is not None:
         if (not isinstance(snapshot, dict) or not re.fullmatch(r'[a-f0-9]{64}', str(snapshot.get('sha256', '')))
                 or not re.fullmatch(r'(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[a-f0-9]{12})', str(snapshot.get('label', '')))):
-            raise ArchiveError('source_unavailable')
+            reject_source('snapshot_identity')
     title = safe_filename(card.get('title'), limit=120)
     metadata = card.get('metadata') or {}
     category = safe_filename(metadata.get('category'), fallback='MYO', limit=40)
@@ -323,10 +348,12 @@ def build_archive(source, work, captures=None):
     tracks = [t for c in chapters for t in c.get('tracks', [])]
     if not tracks or len(tracks) != len(raw_tracks) or len(tracks) > 2000:
         raise ArchiveError('media_failed')
-    if snapshot is not None and (snapshot.get('trackCount') != len(tracks)
-            or not isinstance(snapshot.get('playlistDurationSeconds'), (int, float))
-            or snapshot['playlistDurationSeconds'] <= 0):
-        raise ArchiveError('source_unavailable')
+    if snapshot is not None:
+        if snapshot.get('trackCount') != len(tracks):
+            reject_source('snapshot_count')
+        duration = snapshot.get('playlistDurationSeconds')
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            reject_source('snapshot_duration')
     if str((raw.get('content') or {}).get('playbackType', '')).lower() in {'radio', 'live', 'stream'}:
         raise ArchiveError('media_live_unsupported')
     playlist_name = 'playlist.json'
@@ -458,6 +485,9 @@ def build_drive_archive(source, work, captures=None):
 
 
 class Client:
+    archive_diagnostics = True
+    _completion_acknowledged = False
+
     def __init__(self):
         base = os.environ['TOYO_ARCHIVE_API'].rstrip('/')
         if base != 'https://ui.yackorder.org':
@@ -474,20 +504,40 @@ class Client:
         self.stopped = threading.Event()
         self.lost = threading.Event()
 
+    def _report_api_failure(self, action, kind, status=None, api_code=None):
+        # Job API diagnostics only. Never emit URLs, payloads, credentials or exception text.
+        if not self.archive_diagnostics:
+            return
+        if action == 'heartbeat' and (self._completion_acknowledged or self.stopped.is_set()):
+            return
+        event = {
+            'event': 'archive.api_failure',
+            'operation': action if isinstance(action, str) and action in LOG_OPERATIONS else 'other',
+            'stage': log_stage(getattr(self, 'stage', None)),
+            'kind': kind if kind in {'http', 'invalid_json', 'timeout', 'connection', 'tls', 'request', 'response'} else 'other',
+        }
+        if type(status) is int and 100 <= status <= 599:
+            event['http_status'] = status
+        if api_code in TRUSTED_API_CODES:
+            event['api_code'] = api_code
+        print(json.dumps(event), flush=True)
+
     def call(self, action, data=None):
         heartbeat_failures = 0
         while True:
+            status = None
             try:
                 with requests.post(f'{self.base}/{action}', json=data or {}, headers=self.headers,
                                    timeout=(10,30) if action=='heartbeat' else (10,120), allow_redirects=False) as response:
-                    if response.status_code == 423:
+                    status = response.status_code
+                    if status == 423:
                         # The server renews the lease while this checkpoint waits.
                         pass
-                    elif response.status_code == 410:
+                    elif status == 410:
                         raise ArchiveError('job_cancelled')
-                    elif action=='heartbeat' and (response.status_code==429 or 500<=response.status_code<600):
+                    elif action == 'heartbeat' and (status == 429 or 500 <= status < 600):
                         raise requests.HTTPError('heartbeat_transient')
-                    elif response.status_code != 200:
+                    elif status != 200:
                         code='source_unavailable'
                         # HTTP 409 also means unavailable content or an expired
                         # lease. Only explicit, allowlisted API codes are trusted.
@@ -495,22 +545,46 @@ class Client:
                         if isinstance(raw,bytes) and len(raw)<=16384:
                             try:
                                 error=json.loads(raw)
-                                if isinstance(error,dict) and error.get('code') in ('archive_withdrawn','reconnect_required'):
+                                if isinstance(error,dict) and error.get('code') in TRUSTED_API_CODES:
                                     code=error['code']
                             except (ValueError,UnicodeError):
                                 pass
+                        self._report_api_failure(action, 'http', status, code)
                         raise ArchiveError(code)
                     else:
-                        return response.json()
-            except (requests.Timeout, requests.ConnectionError, requests.HTTPError):
-                if action!='heartbeat':
-                    raise
-                heartbeat_failures += 1
-                # Retry transient failures well inside the ten-minute server lease.
-                # A rejected/replaced lease (4xx other than 423/429) still stops immediately.
-                if heartbeat_failures>=3 or self.stopped.wait(10*heartbeat_failures):
+                        try:
+                            result = response.json()
+                        except ValueError:
+                            self._report_api_failure(action, 'invalid_json', status)
+                            raise
+                        if action in ('complete', 'cold-complete'):
+                            # Cleanup can outlast a heartbeat. Suppress only its late diagnostic.
+                            self._completion_acknowledged = True
+                        return result
+            except RESPONSE_ERRORS:
+                # An interrupted or undecodable response was never eligible for retry.
+                self._report_api_failure(action, 'response', status)
+                raise
+            except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as error:
+                if action == 'heartbeat':
+                    heartbeat_failures += 1
+                    # Do not report recovered heartbeats or interruptions during shutdown.
+                    if heartbeat_failures < 3:
+                        if self.stopped.wait(10 * heartbeat_failures):
+                            raise ArchiveError('source_unavailable')
+                        continue
+                if isinstance(error, requests.exceptions.SSLError):
+                    kind = 'tls'
+                elif isinstance(error, requests.Timeout):
+                    kind = 'timeout'
+                elif isinstance(error, requests.ConnectionError):
+                    kind = 'connection'
+                else:
+                    kind = 'http' if status is not None else 'request'
+                self._report_api_failure(action, kind, status)
+                if action == 'heartbeat':
                     raise ArchiveError('source_unavailable')
-                continue
+                raise
             if self.stopped.wait(10):
                 raise ArchiveError('source_unavailable')
 
