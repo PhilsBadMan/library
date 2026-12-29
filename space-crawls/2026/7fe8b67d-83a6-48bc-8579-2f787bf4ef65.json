@@ -1,0 +1,10 @@
+{
+  "source": "yoto-space",
+  "runId": "7fe8b67d-83a6-48bc-8579-2f787bf4ef65",
+  "capturedAt": "2026-12-29T03:56:06.246Z",
+  "status": "incomplete",
+  "newUrls": [],
+  "removedUrls": [],
+  "baselinePreserved": true,
+  "error": "discovery_page_limit"
+}
