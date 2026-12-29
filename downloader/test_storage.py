@@ -353,12 +353,16 @@ class DeliveryTests(unittest.TestCase):
                  'providerBytes':len(payload),'uploadedAt':1800000000000,'verification':'provider-metadata',
                  'observedAt':1800000000000,'uploadedAtPrecision':'minute','evidenceSource':'gofile-owner-properties'}
         source['checkpoint']={'hotReceipt':receipt}
+        source['restoreUnknown']=True  # Verifying a receipt must never start a replacement.
         for presence in ['present','missing','unknown']:
             with tempfile.TemporaryDirectory() as tmp,patch.object(storage_runner,'check_page',return_value=presence) as check,patch.object(storage_runner,'Drive') as drive,patch.object(storage_runner,'upload') as upload:
                 client=Mock()
                 if presence=='present':storage_runner.deliver(client,source,Path(tmp));self.assertEqual(client.call.call_args.args,('complete',{'presence':'present'}))
                 else:
-                    with self.assertRaises(ArchiveError):storage_runner.deliver(client,source,Path(tmp))
+                    with self.assertRaises(ArchiveError) as error:
+                        storage_runner.deliver(client,source,Path(tmp))
+                    self.assertEqual(error.exception.code, 'verification_failed' if presence == 'missing' else 'page_unknown')
+                    client.call.assert_called_once_with('page-result', {'presence': presence})
                     self.assertNotIn('complete',[c.args[0] for c in client.call.call_args_list])
                 check.assert_called_once_with(receipt['pageUrl'],receipt['filename']);drive.assert_not_called();upload.assert_not_called()
 

@@ -44,12 +44,29 @@ sanitized content produces deterministic bytes and reuses its Drive object.
 
 Free Gofile delivery uses only its ordinary public page and free upload endpoint.
 Page results are present/missing/unknown. A loading shell, challenge, access
-restriction, rate limit, or changed layout is unknown and never causes a
-replacement. An explicit missing-content page must be observed twice before
+restriction, rate limit, or changed layout is unknown (see `restoreUnknown`
+below). An explicit missing-content page must be observed twice before
 replacing an existing copy. No Premium listing/direct-link APIs, fake retention
 downloads, account creation, or challenge bypass is used. Returned upload size/MD5
 must match the verified cold file; persist the receipt before publishing. This is
 provider acknowledgement, not independent Gofile SHA-256 download readback.
+
+A frozen file can still show a Download button. The browser observes the
+public page's own folder response without replaying it. Two loads must show
+`isFrozen: true` for the same unique filename, folder ID and file ID in a
+complete listing. A folder notice alone cannot confirm this. Failed listings
+leave the normal page checks and `restoreUnknown` policy in place.
+
+When confirmed, the worker logs `archive.gofile_cold_storage` without
+identifiers and reports the existing `missing` result. This means the public
+copy is unavailable for delivery. It does not imply deletion.
+
+- Normal delivery can restore the verified Drive archive.
+- Check-only jobs complete with `missing`. A `gofile-check` job passes that
+  result to `myo-presence`. Neither path uploads a file.
+- Resuming a `provider-metadata` receipt requires a present file. A confirmed
+  frozen copy fails with `verification_failed` without another upload.
+- Podcast recovery stops before clicking a known frozen file.
 
 No media, private source JSON, Google or Gofile locations, tokens, browser traces,
 screenshots, caches, job summaries or workflow artifacts are published. All media
