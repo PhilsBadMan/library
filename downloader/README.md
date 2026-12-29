@@ -87,6 +87,33 @@ Unimported staged copies remain private until import or explicit owner cleanup.
 Existing completed import rechecks reuse their acknowledged Drive file. These
 changes enable no automatic processing and run no canaries on deployment.
 
+## Diagnosing archive and storage job failures
+
+Look for the first `archive.api_failure` in the job log. For example, a
+rejected Toyo source request can produce this line.
+
+```json
+{"event":"archive.api_failure","operation":"source","stage":"fetching","kind":"http","http_status":409}
+```
+
+HTTP 409 alone cannot distinguish unavailable content from a lost lease.
+Only an explicit `archive_withdrawn` or `reconnect_required` response adds
+`api_code`. A failed `fail` operation means the worker could not report the
+original error. Check earlier events. Transport errors may have no HTTP
+status. Pauses, cancellations, recovered heartbeats and heartbeat failures
+after a successful `complete` or `cold-complete` response produce no such event.
+
+For `archive.unexpected_failure`, malformed JSON is classified as `metadata`
+and interrupted or undecodable response bodies as `response`. Local file
+errors remain `filesystem` with a fixed reason such as `missing`.
+
+`archive.source_rejected` identifies a card ID, snapshot identity, track
+count, duration or withdrawal notice check that failed in `runner.py`.
+Other causes of `source_unavailable`, including a trashed Drive file or an
+invalid Sooper Books source, can still have no diagnostic. These events
+omit private values, URLs, account details and raw responses. Job error
+codes are unchanged.
+
 ## Public Yoto Space discovery and versioned archives
 
 `space-crawl.yml` dispatches `space_crawl.py` using an opaque leased discovery job.
