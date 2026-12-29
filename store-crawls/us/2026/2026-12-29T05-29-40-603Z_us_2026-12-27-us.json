@@ -1,0 +1,14 @@
+{
+  "status": "complete",
+  "region": "us",
+  "jobId": "2026-12-27-us",
+  "capturedAt": "2026-12-29T05:29:40.603Z",
+  "source": "yoto-public-store-catalog-v2",
+  "store": "https://us.yotoplay.com",
+  "previousJobId": "2026-12-20-us",
+  "urlCount": 1640,
+  "urlResolutionVersion": "storefront-v1",
+  "baseline": false,
+  "newUrls": [],
+  "removedUrls": []
+}
